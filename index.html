@@ -1567,7 +1567,7 @@ function saveRecipe() {
       createdAt: isEditing && original ? original.createdAt : Date.now(),
     };
     const ref = isEditing ? fdb.collection("recipes").doc(editingRecipeId) : fdb.collection("recipes").doc();
-    ref.set(data).then(() => {
+    ref.set(data, { merge: true }).then(() => {
       const goToId = isEditing ? editingRecipeId : null;
       editingRecipeId = null;
       if (goToId) { timers = {}; viewServings = null; route = { screen: "detail", selectedId: goToId, step: -1 }; }
@@ -2539,7 +2539,7 @@ function renderBackup() {
     "Scarica tutte le ricette attuali (" + recipes.length + ") in un file JSON, da tenere come copia di sicurezza."));
   const exportBtn = el("button", { class: "btn-ghost", style: { marginBottom: "26px" } }, [el("span", { html: ICONS.download }), " Esporta backup (JSON)"]);
   exportBtn.addEventListener("click", () => {
-    downloadJSON("cucina-backup-" + new Date().toISOString().slice(0, 10) + ".json", recipes);
+    downloadJSON("cucina-backup-" + new Date().toISOString().slice(0, 10) + ".json", [...new Map([...recipes, ...myExclusiveRecipes].map((r) => [r.id, r])).values()]);
   });
   body.appendChild(exportBtn);
 
@@ -2605,6 +2605,9 @@ function renderBackup() {
         name: r.name,
         categories: validCats.length ? validCats : [CATEGORIES[0].key],
         exclusive: !!r.exclusive,
+        servings: parseInt(r.servings, 10) || 4,
+        prepMinutes: parseInt(r.prepMinutes, 10) || 0,
+        difficulty: r.difficulty || "media",
         coverImage: r.coverImage || null,
         ingredients: normIngredients,
         ingredientNames: ingredientNames,
@@ -2617,7 +2620,7 @@ function renderBackup() {
         createdAt: hasId && r.createdAt ? r.createdAt : now + i,
       };
       const ref = hasId ? fdb.collection("recipes").doc(r.id) : fdb.collection("recipes").doc();
-      ref.set(data).then(() => { done++; writeNext(i + 1); }).catch((e) => { console.error(e); failed++; writeNext(i + 1); });
+      ref.set(data, { merge: true }).then(() => { done++; writeNext(i + 1); }).catch((e) => { console.error(e); failed++; writeNext(i + 1); });
     };
     writeNext(0);
   });
