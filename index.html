@@ -703,8 +703,8 @@ function formatGrams(g) {
   }
   return Math.round(g) + "g";
 }
-function addRecipeToShoppingList(rec) {
-  const items = [...shoppingItems];
+function addRecipeToShoppingList(rec, target) {
+  const items = target || [...shoppingItems];
   let addedCount = 0;
 
   (rec.ingredients || []).forEach((ing) => {
@@ -748,6 +748,7 @@ function addRecipeToShoppingList(rec) {
     }
   });
 
+  if (target) return addedCount;
   if (addedCount === 0) return 0;
   saveShoppingList(items);
   return addedCount;
@@ -2350,6 +2351,32 @@ function renderPlanner() {
   if (hasAny) {
     const clearBtn = el("button", { class: "btn-ghost", style: { marginBottom: "14px", color: "var(--clay)", borderColor: "var(--clay)" } }, "Svuota la settimana");
     clearBtn.addEventListener("click", clearMealPlan);
+    const listBtn = el("button", { class: "btn-primary", style: { marginBottom: "10px" } }, "Crea lista della spesa");
+    let confirming = false;
+    listBtn.addEventListener("click", () => {
+      if (shoppingItems.length && !confirming) {
+        confirming = true;
+        listBtn.textContent = "Tocca ancora: sostituisce la lista attuale";
+        return;
+      }
+      const items = [];
+      let missing = 0;
+      PLAN_DAYS.forEach((d) => (mealPlan[d.key] || []).forEach((id) => {
+        const rec = getRecipeById(id);
+        if (rec) addRecipeToShoppingList(rec, items); else missing++;
+      }));
+      if (!items.length) {
+        banner = { type: "error", text: "Nessun ingrediente trovato: la lista non è stata modificata." };
+        renderPlanner();
+        return;
+      }
+      if (missing) banner = { type: "error", text: "Attenzione: " + missing + " ricette non disponibili non sono nella lista." };
+      route = { screen: "shopping", selectedId: null };
+      saveShoppingList(items);
+      shoppingItems = items;
+      render();
+    });
+    body.appendChild(listBtn);
     body.appendChild(clearBtn);
   }
 
