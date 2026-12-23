@@ -598,6 +598,12 @@ let myFollowing = [];
 let profileCache = {};
 let myExclusiveRecipes = [];
 let shoppingItems = [];
+let personalItems = [];
+let sharedList = null;
+let personalNotes = [];
+let noteRendering = false;
+let invitesIn = [];
+let invitesOut = [];
 let viewServings = null;
 let mealPlan = {};
 const PLAN_DAYS = [
@@ -636,6 +642,7 @@ function initFirebase() {
       ensureProfileDoc();
       subscribeMyExclusive();
       subscribeShoppingList();
+      subscribeSharing();
       subscribeMealPlan();
       render();
     } else {
@@ -649,6 +656,11 @@ function initFirebase() {
       myExclusiveRecipes = [];
       exclusiveDocCache = {};
       shoppingItems = [];
+      personalItems = [];
+      sharedList = null;
+      personalNotes = [];
+      invitesIn = [];
+      invitesOut = [];
       mealPlan = {};
       route = { screen: "login", selectedId: null };
       render();
@@ -683,16 +695,20 @@ function toggleVote(rec) {
 function subscribeShoppingList() {
   fdb.collection("shoppingLists").doc(currentUid).onSnapshot(
     (doc) => {
-      shoppingItems = (doc.exists && Array.isArray(doc.data().items)) ? doc.data().items : [];
+      personalNotes = (doc.exists && doc.data().notes) || [];
+      personalItems = (doc.exists && Array.isArray(doc.data().items)) ? doc.data().items : [];
+      shoppingItems = sharedList ? sharedList.items : personalItems;
       if (route.screen === "shopping") renderShoppingList();
     },
     (err) => console.error("shopping list onSnapshot error", err)
   );
 }
 function saveShoppingList(items) {
-  fdb.collection("shoppingLists").doc(currentUid).set({ items }).catch((e) => {
+  (sharedList
+    ? fdb.collection("sharedLists").doc(sharedList.id).update({ items })
+    : fdb.collection("shoppingLists").doc(currentUid).set({ items }, { merge: true })).catch((e) => {
     console.error(e);
-    banner = { type: "error", text: "Salvataggio lista non riuscito (" + e.code + "). Controlla le regole Firestore per shoppingLists." };
+    banner = { type: "error", text: "Salvataggio lista non riuscito (" + e.code + "). Controlla le regole Firestore." };
     renderCurrent();
   });
 }
@@ -2399,7 +2415,7 @@ function renderPlanner() {
     listBtn.addEventListener("click", () => {
       if (shoppingItems.length && !confirming) {
         confirming = true;
-        listBtn.textContent = "Tocca ancora: sostituisce la lista attuale";
+        listBtn.textContent = sharedList ? "Tocca ancora: sostituisce la lista per TUTTI" : "Tocca ancora: sostituisce la lista attuale";
         return;
       }
       const items = [];
@@ -2439,12 +2455,180 @@ function renderPlanner() {
 }
 
 /* ---------------- shopping list screen ---------------- */
+/* ---------------- shared shopping list ---------------- */
+function refreshShopping() { if (route.screen === "shopping") renderShoppingList(); }
+function shareError(e) {
+  console.error(e);
+  banner = { type: "error", text: "Condivisione non riuscita (" + (e.code || e.message) + ")." };
+  renderCurrent();
+}
+function subscribeSharing() {
+  const me = currentUid;
+  fdb.collection("sharedLists").where("members", "array-contains", me).onSnapshot((snap) => {
+    if (currentUid !== me) return;
+    const doc = snap.docs[0];
+    sharedList = doc ? { id: doc.id, members: doc.data().members, items: doc.data().items || [], notes: doc.data().notes || [] } : null;
+    shoppingItems = sharedList ? sharedList.items : personalItems;
+    refreshShopping();
+  }, shareError);
+  fdb.collection("listInvites").where("toUid", "==", me).onSnapshot((snap) => {
+    if (currentUid !== me) return;
+    const isNew = snap.size > invitesIn.length;
+    invitesIn = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    if (isNew) { banner = { type: "error", text: "Hai un invito a condividere la spesa: apri Lista della spesa." }; renderCurrent(); }
+    else refreshShopping();
+  }, shareError);
+  fdb.collection("listInvites").where("fromUid", "==", me).onSnapshot((snap) => {
+    if (currentUid !== me) return;
+    invitesOut = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    refreshShopping();
+  }, shareError);
+}
+async function profileName(uid) {
+  const doc = await fdb.collection("profiles").doc(uid).get();
+  return (doc.exists && doc.data().displayName) || "Utente";
+}
+async function inviteToList(uid) {
+  let listId = sharedList && sharedList.id;
+  if (!listId) {
+    const ref = fdb.collection("sharedLists").doc();
+    await ref.set({ members: [currentUid], items: shoppingItems, notes: personalNotes });
+    listId = ref.id;
+  }
+  await fdb.collection("listInvites").doc(listId + "_" + uid).set({ listId, fromUid: currentUid, toUid: uid, createdAt: Date.now() });
+}
+async function leaveList() {
+  if (!sharedList) return;
+  const list = sharedList;
+  await Promise.all(invitesOut.filter((i) => i.listId === list.id).map((i) => fdb.collection("listInvites").doc(i.id).delete()));
+  const ref = fdb.collection("sharedLists").doc(list.id);
+  if (list.members.length === 1) await ref.delete();
+  else await ref.update({ members: firebase.firestore.FieldValue.arrayRemove(currentUid) });
+}
+async function acceptInvite(inv) {
+  if (sharedList && sharedList.id !== inv.listId) await leaveList();
+  const batch = fdb.batch();
+  batch.update(fdb.collection("sharedLists").doc(inv.listId), { members: firebase.firestore.FieldValue.arrayUnion(currentUid) });
+  batch.delete(fdb.collection("listInvites").doc(inv.id));
+  await batch.commit();
+}
+function sharePanel() {
+  const card = el("div", { class: "card", style: { padding: "12px 14px", marginBottom: "14px" } });
+  const line = (uid, prefix) => {
+    const p = el("p", { style: { fontSize: "13px", margin: "6px 0" } }, prefix + "…");
+    profileName(uid).then((n) => { p.textContent = prefix + n; }).catch(console.error);
+    return p;
+  };
+  const button = (label, action) => {
+    const b = el("button", { class: "btn-ghost", style: { margin: "4px 6px 4px 0" } }, label);
+    b.addEventListener("click", () => { b.disabled = true; action().catch(shareError); });
+    return b;
+  };
+  invitesIn.forEach((inv) => {
+    card.appendChild(line(inv.fromUid, "Invito da "));
+    card.appendChild(button(sharedList ? "Accetta (lasci la lista attuale)" : "Accetta", () => acceptInvite(inv)));
+    card.appendChild(button("Rifiuta", () => fdb.collection("listInvites").doc(inv.id).delete()));
+  });
+  const others = sharedList ? sharedList.members.filter((u) => u !== currentUid) : [];
+  others.forEach((u) => card.appendChild(line(u, "Condivisa con ")));
+  invitesOut.forEach((inv) => {
+    card.appendChild(line(inv.toUid, "In attesa di "));
+    card.appendChild(button("Annulla invito", () => fdb.collection("listInvites").doc(inv.id).delete()));
+  });
+  if (others.length) card.appendChild(button("Esci dalla condivisione", leaveList));
+  const picker = el("div", {});
+  const open = el("button", { class: "btn-ghost" }, "Condividi la lista");
+  open.addEventListener("click", async () => {
+    open.disabled = true;
+    try {
+      const taken = [...others, ...invitesOut.map((i) => i.toUid)];
+      const checks = await Promise.all(myFollowing.filter((u) => u !== currentUid && !taken.includes(u)).map(async (u) =>
+        (await fdb.collection("follows").doc(followDocId(u, currentUid)).get()).exists ? u : null));
+      const mutual = checks.filter(Boolean);
+      if (!mutual.length) picker.appendChild(el("p", { style: { fontSize: "12px", color: "var(--ink-soft)" } }, "Nessun altro da invitare: dovete seguirvi a vicenda."));
+      for (const u of mutual) picker.appendChild(button("Invita " + (await profileName(u)), () => inviteToList(u)));
+    } catch (e) { shareError(e); }
+  });
+  card.append(open, picker);
+  return card;
+}
+
+function currentNotes() { return sharedList ? sharedList.notes : personalNotes; }
+function saveNotes(notes) {
+  if (sharedList) sharedList.notes = notes; else personalNotes = notes;
+  (sharedList
+    ? fdb.collection("sharedLists").doc(sharedList.id).update({ notes })
+    : fdb.collection("shoppingLists").doc(currentUid).set({ notes }, { merge: true })).catch((e) => {
+      banner = { type: "error", text: "Salvataggio elenco non riuscito (" + e.code + ")." };
+      renderCurrent();
+    });
+  refreshShopping();
+}
+function notesCard() {
+  const card = el("div", { class: "card", style: { padding: "12px 14px", marginBottom: "14px" } });
+  card.appendChild(el("h3", { class: "display", style: { fontSize: "15px", margin: "0 0 6px" } }, "Altre cose da comprare"));
+  const field = { flex: 1, minWidth: 0, border: "none", background: "transparent", color: "inherit", fontSize: "16px", padding: "6px 0" };
+  const press = (label, style, action) => {
+    const b = el("button", { style }, label);
+    b.addEventListener("mousedown", (e) => e.preventDefault());
+    b.addEventListener("click", action);
+    return b;
+  };
+  const notes = currentNotes();
+  [...notes.filter((n) => !n.done), ...notes.filter((n) => n.done)].forEach((n) => {
+    const input = el("input", { style: { ...field, textDecoration: n.done ? "line-through" : "none", opacity: n.done ? "0.5" : "1" } });
+    input.value = n.text;
+    input.dataset.note = n.id;
+    input.addEventListener("blur", () => {
+      const text = input.value.trim();
+      const old = currentNotes().find((x) => x.id === n.id);
+      if (noteRendering || !old || old.text === text) return;
+      saveNotes(currentNotes().map((x) => x.id === n.id ? { ...x, text } : x).filter((x) => x.text));
+    });
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") input.blur(); });
+    const dot = press(n.done ? "○" : "●", { fontSize: "18px", width: "28px", textAlign: "left" }, () =>
+      saveNotes(currentNotes().map((x) => x.id === n.id ? { ...x, done: !x.done, text: input.value.trim() || x.text } : x)));
+    card.appendChild(el("div", { class: "row" }, [dot, input]));
+  });
+  const fresh = el("input", { style: field, placeholder: "Scrivi e premi Invio…" });
+  fresh.dataset.note = "new";
+  const add = () => {
+    const text = fresh.value.trim();
+    if (!text) return;
+    fresh.value = "";
+    saveNotes([...currentNotes(), { id: Date.now() + "-" + Math.random().toString(36).slice(2, 7), text, done: false }]);
+  };
+  fresh.addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
+  card.appendChild(el("div", { class: "row" }, [press("+", { fontSize: "20px", width: "28px", textAlign: "left" }, add), fresh]));
+  if (notes.length) {
+    let confirming = false;
+    const clear = press("Pulisci elenco", { color: "var(--clay)", fontSize: "13px", marginTop: "8px" }, () => {
+      if (!confirming) { confirming = true; clear.textContent = sharedList ? "Tocca ancora: cancella per TUTTI" : "Tocca ancora per cancellare"; return; }
+      if (document.activeElement) { noteRendering = true; document.activeElement.blur(); noteRendering = false; }
+      saveNotes([]);
+    });
+    card.appendChild(clear);
+  }
+  return card;
+}
+
 function renderShoppingList() {
+  const active = document.activeElement;
+  const keep = active && active.dataset && active.dataset.note
+    ? { id: active.dataset.note, value: active.value, pos: active.selectionStart } : null;
+  noteRendering = true;
   app.innerHTML = "";
+  noteRendering = false;
+  if (keep) queueMicrotask(() => {
+    const input = app.querySelector('[data-note="' + keep.id + '"]');
+    if (input) { input.value = keep.value; input.focus(); input.setSelectionRange(keep.pos, keep.pos); }
+  });
   app.appendChild(header({ title: "Lista della spesa", back: true, onBack: () => { route = { screen: "home", selectedId: null }; render(); } }));
   const body = el("div", { style: { padding: "0 20px 40px" } });
   const shopBanner = bannerNode();
   if (shopBanner) body.appendChild(shopBanner);
+  body.appendChild(sharePanel());
+  body.appendChild(notesCard());
 
   if (shoppingItems.length === 0) {
     body.appendChild(el("div", { style: { textAlign: "center", padding: "60px 0", color: "var(--ink-soft)" } }, [
