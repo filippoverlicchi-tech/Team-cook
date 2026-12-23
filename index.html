@@ -772,6 +772,7 @@ function subscribeMealPlan() {
     (doc) => {
       mealPlan = (doc.exists && doc.data().days) ? doc.data().days : {};
       if (route.screen === "planner") renderPlanner();
+      if (route.screen === "planDay") renderPlanDay();
     },
     (err) => console.error("meal plan onSnapshot error", err)
   );
@@ -1011,6 +1012,7 @@ function renderCurrent() {
   else if (route.screen === "follow-list") renderFollowList();
   else if (route.screen === "shopping") renderShoppingList();
   else if (route.screen === "planner") renderPlanner();
+  else if (route.screen === "planDay") renderPlanDay();
   else if (route.screen === "stories") renderStories();
   else if (route.screen === "story-create") renderStoryCreate();
   else renderLogin();
@@ -2340,6 +2342,47 @@ function openRecipePickerForDay(dayKey, dayLabel) {
   document.body.appendChild(backdrop);
 }
 
+const MEAL_SLOTS = [
+  { key: "colazione", label: "Colazione" },
+  { key: "pranzo", label: "Pranzo" },
+  { key: "cena", label: "Cena" },
+  { key: "extra", label: "Extra" },
+];
+// "extra" usa la chiave del giorno: le ricette già pianificate finiscono lì
+function slotKey(day, slot) { return slot === "extra" ? day : day + "_" + slot; }
+function dayIds(day) { return MEAL_SLOTS.flatMap((m) => mealPlan[slotKey(day, m.key)] || []); }
+
+function renderPlanDay() {
+  const d = PLAN_DAYS.find((x) => x.key === route.day);
+  app.innerHTML = "";
+  app.appendChild(header({ title: d.label, back: true, onBack: () => { route = { screen: "planner", selectedId: null }; render(); } }));
+  const body = el("div", { style: { padding: "0 20px 40px" } });
+  const dayBanner = bannerNode();
+  if (dayBanner) body.appendChild(dayBanner);
+  MEAL_SLOTS.forEach((m) => {
+    const key = slotKey(d.key, m.key);
+    const card = el("div", { class: "card", style: { padding: "12px 14px", marginBottom: "12px", overflow: "visible" } });
+    const head = el("div", { class: "row", style: { justifyContent: "space-between" } });
+    head.appendChild(el("h3", { class: "display", style: { fontSize: "15px", margin: 0 } }, m.label));
+    const addBtn = el("button", { class: "icon-btn", html: ICONS.plus, style: { background: "var(--card-dim)", width: "28px", height: "28px", padding: 0 } });
+    addBtn.addEventListener("click", () => openRecipePickerForDay(key, d.label + " · " + m.label));
+    head.appendChild(addBtn);
+    card.appendChild(head);
+    (mealPlan[key] || []).forEach((id) => {
+      const rec = getRecipeById(id);
+      const row = el("div", { class: "row", style: { justifyContent: "space-between", padding: "6px 0", borderTop: "1px solid var(--line)" } });
+      const nameBtn = el("button", { style: { fontSize: "13.5px", textAlign: "left", flex: 1 } }, rec ? rec.name : "Ricetta non più disponibile");
+      if (rec) nameBtn.addEventListener("click", () => { timers = {}; viewServings = null; route = { screen: "detail", selectedId: rec.id, step: -1 }; render(); });
+      const rm = el("button", { html: ICONS.x, style: { color: "var(--ink-soft)" } });
+      rm.addEventListener("click", () => removeFromPlan(key, id));
+      row.append(nameBtn, rm);
+      card.appendChild(row);
+    });
+    body.appendChild(card);
+  });
+  app.appendChild(body);
+}
+
 function renderPlanner() {
   app.innerHTML = "";
   app.appendChild(header({ title: "Pianificazione settimanale", back: true, onBack: () => { route = { screen: "home", selectedId: null }; render(); } }));
@@ -2347,7 +2390,7 @@ function renderPlanner() {
   const planBanner = bannerNode();
   if (planBanner) body.appendChild(planBanner);
 
-  const hasAny = PLAN_DAYS.some((d) => (mealPlan[d.key] || []).length > 0);
+  const hasAny = PLAN_DAYS.some((d) => dayIds(d.key).length > 0);
   if (hasAny) {
     const clearBtn = el("button", { class: "btn-ghost", style: { marginBottom: "14px", color: "var(--clay)", borderColor: "var(--clay)" } }, "Svuota la settimana");
     clearBtn.addEventListener("click", clearMealPlan);
@@ -2361,7 +2404,7 @@ function renderPlanner() {
       }
       const items = [];
       let missing = 0;
-      PLAN_DAYS.forEach((d) => (mealPlan[d.key] || []).forEach((id) => {
+      PLAN_DAYS.forEach((d) => dayIds(d.key).forEach((id) => {
         const rec = getRecipeById(id);
         if (rec) addRecipeToShoppingList(rec, items); else missing++;
       }));
@@ -2381,29 +2424,14 @@ function renderPlanner() {
   }
 
   PLAN_DAYS.forEach((d) => {
-    const card = el("div", { class: "card", style: { padding: "12px 14px", marginBottom: "12px", overflow: "visible" } });
-    const head = el("div", { class: "row", style: { justifyContent: "space-between", marginBottom: "6px" } });
-    head.appendChild(el("h3", { class: "display", style: { fontSize: "15px", margin: 0 } }, d.label));
-    const addBtn = el("button", { class: "icon-btn", html: ICONS.plus, style: { background: "var(--card-dim)", width: "28px", height: "28px", padding: 0 } });
-    addBtn.addEventListener("click", () => openRecipePickerForDay(d.key, d.label));
-    head.appendChild(addBtn);
-    card.appendChild(head);
-
-    const ids = mealPlan[d.key] || [];
-    if (ids.length === 0) {
-      card.appendChild(el("p", { style: { fontSize: "12px", color: "var(--ink-soft)", margin: 0 } }, "Nessuna ricetta pianificata."));
-    } else {
-      ids.forEach((id) => {
-        const rec = getRecipeById(id);
-        const row = el("div", { class: "row", style: { justifyContent: "space-between", padding: "6px 0", borderTop: "1px solid var(--line)" } });
-        const nameBtn = el("button", { style: { fontSize: "13.5px", textAlign: "left", flex: 1 } }, rec ? rec.name : "Ricetta non più disponibile");
-        if (rec) nameBtn.addEventListener("click", () => { timers = {}; viewServings = null; route = { screen: "detail", selectedId: rec.id, step: -1 }; render(); });
-        const rm = el("button", { html: ICONS.x, style: { color: "var(--ink-soft)" } });
-        rm.addEventListener("click", () => removeFromPlan(d.key, id));
-        row.append(nameBtn, rm);
-        card.appendChild(row);
-      });
-    }
+    const card = el("button", { class: "card", style: { display: "block", width: "100%", textAlign: "left", padding: "12px 14px", marginBottom: "12px" } });
+    card.appendChild(el("h3", { class: "display", style: { fontSize: "15px", margin: "0 0 6px" } }, d.label + "  ›"));
+    const lines = MEAL_SLOTS.map((m) => {
+      const names = (mealPlan[slotKey(d.key, m.key)] || []).map((id) => (getRecipeById(id) || {}).name || "Ricetta non disponibile");
+      return names.length ? m.label + ": " + names.join(", ") : null;
+    }).filter(Boolean);
+    (lines.length ? lines : ["Nessuna ricetta pianificata."]).forEach((t) => card.appendChild(el("p", { style: { fontSize: "12px", color: "var(--ink-soft)", margin: "2px 0" } }, t)));
+    card.addEventListener("click", () => { route = { screen: "planDay", selectedId: null, day: d.key }; render(); window.scrollTo(0, 0); });
     body.appendChild(card);
   });
 
@@ -2669,6 +2697,7 @@ function render() {
   else if (route.screen === "follow-list") renderFollowList();
   else if (route.screen === "shopping") renderShoppingList();
   else if (route.screen === "planner") renderPlanner();
+  else if (route.screen === "planDay") renderPlanDay();
   else if (route.screen === "stories") renderStories();
   else if (route.screen === "story-create") renderStoryCreate();
   else renderHome();
