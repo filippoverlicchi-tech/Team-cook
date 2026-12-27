@@ -602,8 +602,10 @@ let personalItems = [];
 let sharedList = null;
 let personalNotes = [];
 let noteRendering = false;
-let invitesIn = [];
-let invitesOut = [];
+let invites = { list: { in: [], out: [] }, plan: { in: [], out: [] } };
+let personalPlan = {};
+let sharedPlan = null;
+let planCache = {};
 let viewServings = null;
 let mealPlan = {};
 const PLAN_DAYS = [
@@ -659,8 +661,10 @@ function initFirebase() {
       personalItems = [];
       sharedList = null;
       personalNotes = [];
-      invitesIn = [];
-      invitesOut = [];
+      invites = { list: { in: [], out: [] }, plan: { in: [], out: [] } };
+      personalPlan = {};
+      sharedPlan = null;
+      planCache = {};
       mealPlan = {};
       route = { screen: "login", selectedId: null };
       render();
@@ -786,7 +790,9 @@ function clearShoppingList() {
 function subscribeMealPlan() {
   fdb.collection("mealPlans").doc(currentUid).onSnapshot(
     (doc) => {
-      mealPlan = (doc.exists && doc.data().days) ? doc.data().days : {};
+      personalPlan = (doc.exists && doc.data().days) ? doc.data().days : {};
+      mealPlan = sharedPlan ? sharedPlan.days : personalPlan;
+      loadPlanRecipes();
       if (route.screen === "planner") renderPlanner();
       if (route.screen === "planDay") renderPlanDay();
     },
@@ -794,9 +800,11 @@ function subscribeMealPlan() {
   );
 }
 function saveMealPlan(days) {
-  fdb.collection("mealPlans").doc(currentUid).set({ days }).catch((e) => {
+  (sharedPlan
+    ? fdb.collection("sharedPlans").doc(sharedPlan.id).update({ days })
+    : fdb.collection("mealPlans").doc(currentUid).set({ days })).catch((e) => {
     console.error(e);
-    banner = { type: "error", text: "Salvataggio planner non riuscito (" + e.code + "). Controlla le regole Firestore per mealPlans." };
+    banner = { type: "error", text: "Salvataggio planner non riuscito (" + e.code + "). Controlla le regole Firestore." };
     renderCurrent();
   });
 }
@@ -954,7 +962,8 @@ function fetchExclusiveFor(uid, cb) {
     .catch((e) => { console.error(e); cb([]); });
 }
 
-function getRecipeById(id) {
+function getRecipeById(id) { return findRecipe(id) || planCache[id]; }
+function findRecipe(id) {
   return recipes.find((r) => r.id === id) || exclusiveDocCache[id] || null;
 }
 
@@ -2409,7 +2418,11 @@ function renderPlanner() {
   const hasAny = PLAN_DAYS.some((d) => dayIds(d.key).length > 0);
   if (hasAny) {
     const clearBtn = el("button", { class: "btn-ghost", style: { marginBottom: "14px", color: "var(--clay)", borderColor: "var(--clay)" } }, "Svuota la settimana");
-    clearBtn.addEventListener("click", clearMealPlan);
+    let clearing = false;
+    clearBtn.addEventListener("click", () => {
+      if (sharedPlan && !clearing) { clearing = true; clearBtn.textContent = "Tocca ancora: svuota per TUTTI"; return; }
+      clearMealPlan();
+    });
     const listBtn = el("button", { class: "btn-primary", style: { marginBottom: "10px" } }, "Crea lista della spesa");
     let confirming = false;
     listBtn.addEventListener("click", () => {
@@ -2439,6 +2452,7 @@ function renderPlanner() {
     body.appendChild(clearBtn);
   }
 
+  body.appendChild(sharePanel("plan"));
   PLAN_DAYS.forEach((d) => {
     const card = el("button", { class: "card", style: { display: "block", width: "100%", textAlign: "left", padding: "12px 14px", marginBottom: "12px" } });
     card.appendChild(el("h3", { class: "display", style: { fontSize: "15px", margin: "0 0 6px" } }, d.label + "  ›"));
@@ -2455,8 +2469,34 @@ function renderPlanner() {
 }
 
 /* ---------------- shopping list screen ---------------- */
-/* ---------------- shared shopping list ---------------- */
+/* ---------------- shared shopping list and planner ---------------- */
+const SHARE = {
+  list: { col: "sharedLists", inv: "listInvites", title: "la lista", screen: "Lista della spesa",
+    current: () => sharedList, initial: () => ({ items: shoppingItems, notes: personalNotes }),
+    apply: (doc) => {
+      sharedList = doc ? { id: doc.id, members: doc.data().members, items: doc.data().items || [], notes: doc.data().notes || [] } : null;
+      shoppingItems = sharedList ? sharedList.items : personalItems;
+    } },
+  plan: { col: "sharedPlans", inv: "planInvites", title: "il planner", screen: "Pianificazione settimanale",
+    current: () => sharedPlan, initial: () => ({ days: mealPlan }),
+    apply: (doc) => {
+      sharedPlan = doc ? { id: doc.id, members: doc.data().members, days: doc.data().days || {} } : null;
+      mealPlan = sharedPlan ? sharedPlan.days : personalPlan;
+      loadPlanRecipes();
+    } },
+};
 function refreshShopping() { if (route.screen === "shopping") renderShoppingList(); }
+function refreshShared() {
+  if (["shopping", "planner", "planDay"].includes(route.screen)) renderCurrent();
+}
+// ricette in programma non ancora caricate (es. esclusive aggiunte da un altro membro)
+function loadPlanRecipes() {
+  Object.values(mealPlan).flat().filter((id) => !getRecipeById(id)).forEach((id) => {
+    fdb.collection("recipes").doc(id).get().then((doc) => {
+      if (doc.exists) { planCache[id] = { ...doc.data(), id }; refreshShared(); }
+    }).catch(() => {});
+  });
+}
 function shareError(e) {
   console.error(e);
   banner = { type: "error", text: "Condivisione non riuscita (" + (e.code || e.message) + ")." };
@@ -2464,55 +2504,57 @@ function shareError(e) {
 }
 function subscribeSharing() {
   const me = currentUid;
-  fdb.collection("sharedLists").where("members", "array-contains", me).onSnapshot((snap) => {
-    if (currentUid !== me) return;
-    const doc = snap.docs[0];
-    sharedList = doc ? { id: doc.id, members: doc.data().members, items: doc.data().items || [], notes: doc.data().notes || [] } : null;
-    shoppingItems = sharedList ? sharedList.items : personalItems;
-    refreshShopping();
-  }, shareError);
-  fdb.collection("listInvites").where("toUid", "==", me).onSnapshot((snap) => {
-    if (currentUid !== me) return;
-    const isNew = snap.size > invitesIn.length;
-    invitesIn = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    if (isNew) { banner = { type: "error", text: "Hai un invito a condividere la spesa: apri Lista della spesa." }; renderCurrent(); }
-    else refreshShopping();
-  }, shareError);
-  fdb.collection("listInvites").where("fromUid", "==", me).onSnapshot((snap) => {
-    if (currentUid !== me) return;
-    invitesOut = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    refreshShopping();
-  }, shareError);
+  Object.entries(SHARE).forEach(([kind, cfg]) => {
+    fdb.collection(cfg.col).where("members", "array-contains", me).onSnapshot((snap) => {
+      if (currentUid !== me) return;
+      cfg.apply(snap.docs[0]);
+      refreshShared();
+    }, shareError);
+    const invitesQuery = (field, key) => fdb.collection(cfg.inv).where(field, "==", me).onSnapshot((snap) => {
+      if (currentUid !== me) return;
+      const isNew = key === "in" && snap.size > invites[kind].in.length;
+      invites[kind][key] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      if (isNew) { banner = { type: "error", text: "Hai un invito a condividere " + cfg.title + ": apri " + cfg.screen + "." }; renderCurrent(); }
+      else refreshShared();
+    }, shareError);
+    invitesQuery("toUid", "in");
+    invitesQuery("fromUid", "out");
+  });
 }
 async function profileName(uid) {
   const doc = await fdb.collection("profiles").doc(uid).get();
   return (doc.exists && doc.data().displayName) || "Utente";
 }
-async function inviteToList(uid) {
-  let listId = sharedList && sharedList.id;
+async function sendInvite(kind, uid) {
+  const cfg = SHARE[kind];
+  let listId = cfg.current() && cfg.current().id;
   if (!listId) {
-    const ref = fdb.collection("sharedLists").doc();
-    await ref.set({ members: [currentUid], items: shoppingItems, notes: personalNotes });
+    const ref = fdb.collection(cfg.col).doc();
+    await ref.set({ members: [currentUid], ...cfg.initial() });
     listId = ref.id;
   }
-  await fdb.collection("listInvites").doc(listId + "_" + uid).set({ listId, fromUid: currentUid, toUid: uid, createdAt: Date.now() });
+  await fdb.collection(cfg.inv).doc(listId + "_" + uid).set({ listId, fromUid: currentUid, toUid: uid, createdAt: Date.now() });
 }
-async function leaveList() {
-  if (!sharedList) return;
-  const list = sharedList;
-  await Promise.all(invitesOut.filter((i) => i.listId === list.id).map((i) => fdb.collection("listInvites").doc(i.id).delete()));
-  const ref = fdb.collection("sharedLists").doc(list.id);
-  if (list.members.length === 1) await ref.delete();
+async function leaveShare(kind) {
+  const cfg = SHARE[kind];
+  const shared = cfg.current();
+  if (!shared) return;
+  await Promise.all(invites[kind].out.filter((i) => i.listId === shared.id).map((i) => fdb.collection(cfg.inv).doc(i.id).delete()));
+  const ref = fdb.collection(cfg.col).doc(shared.id);
+  if (shared.members.length === 1) await ref.delete();
   else await ref.update({ members: firebase.firestore.FieldValue.arrayRemove(currentUid) });
 }
-async function acceptInvite(inv) {
-  if (sharedList && sharedList.id !== inv.listId) await leaveList();
+async function acceptInvite(kind, inv) {
+  const cfg = SHARE[kind];
+  if (cfg.current() && cfg.current().id !== inv.listId) await leaveShare(kind);
   const batch = fdb.batch();
-  batch.update(fdb.collection("sharedLists").doc(inv.listId), { members: firebase.firestore.FieldValue.arrayUnion(currentUid) });
-  batch.delete(fdb.collection("listInvites").doc(inv.id));
+  batch.update(fdb.collection(cfg.col).doc(inv.listId), { members: firebase.firestore.FieldValue.arrayUnion(currentUid) });
+  batch.delete(fdb.collection(cfg.inv).doc(inv.id));
   await batch.commit();
 }
-function sharePanel() {
+function sharePanel(kind) {
+  const cfg = SHARE[kind];
+  const shared = cfg.current();
   const card = el("div", { class: "card", style: { padding: "12px 14px", marginBottom: "14px" } });
   const line = (uid, prefix) => {
     const p = el("p", { style: { fontSize: "13px", margin: "6px 0" } }, prefix + "…");
@@ -2524,29 +2566,30 @@ function sharePanel() {
     b.addEventListener("click", () => { b.disabled = true; action().catch(shareError); });
     return b;
   };
-  invitesIn.forEach((inv) => {
+  const remove = (inv) => fdb.collection(cfg.inv).doc(inv.id).delete();
+  invites[kind].in.forEach((inv) => {
     card.appendChild(line(inv.fromUid, "Invito da "));
-    card.appendChild(button(sharedList ? "Accetta (lasci la lista attuale)" : "Accetta", () => acceptInvite(inv)));
-    card.appendChild(button("Rifiuta", () => fdb.collection("listInvites").doc(inv.id).delete()));
+    card.appendChild(button(shared ? "Accetta (lasci la condivisione attuale)" : "Accetta", () => acceptInvite(kind, inv)));
+    card.appendChild(button("Rifiuta", () => remove(inv)));
   });
-  const others = sharedList ? sharedList.members.filter((u) => u !== currentUid) : [];
-  others.forEach((u) => card.appendChild(line(u, "Condivisa con ")));
-  invitesOut.forEach((inv) => {
+  const others = shared ? shared.members.filter((u) => u !== currentUid) : [];
+  others.forEach((u) => card.appendChild(line(u, "Condivisione con ")));
+  invites[kind].out.forEach((inv) => {
     card.appendChild(line(inv.toUid, "In attesa di "));
-    card.appendChild(button("Annulla invito", () => fdb.collection("listInvites").doc(inv.id).delete()));
+    card.appendChild(button("Annulla invito", () => remove(inv)));
   });
-  if (others.length) card.appendChild(button("Esci dalla condivisione", leaveList));
+  if (others.length) card.appendChild(button("Esci dalla condivisione", () => leaveShare(kind)));
   const picker = el("div", {});
-  const open = el("button", { class: "btn-ghost" }, "Condividi la lista");
+  const open = el("button", { class: "btn-ghost" }, "Condividi " + cfg.title);
   open.addEventListener("click", async () => {
     open.disabled = true;
     try {
-      const taken = [...others, ...invitesOut.map((i) => i.toUid)];
+      const taken = [...others, ...invites[kind].out.map((i) => i.toUid)];
       const checks = await Promise.all(myFollowing.filter((u) => u !== currentUid && !taken.includes(u)).map(async (u) =>
         (await fdb.collection("follows").doc(followDocId(u, currentUid)).get()).exists ? u : null));
       const mutual = checks.filter(Boolean);
       if (!mutual.length) picker.appendChild(el("p", { style: { fontSize: "12px", color: "var(--ink-soft)" } }, "Nessun altro da invitare: dovete seguirvi a vicenda."));
-      for (const u of mutual) picker.appendChild(button("Invita " + (await profileName(u)), () => inviteToList(u)));
+      for (const u of mutual) picker.appendChild(button("Invita " + (await profileName(u)), () => sendInvite(kind, u)));
     } catch (e) { shareError(e); }
   });
   card.append(open, picker);
@@ -2627,7 +2670,7 @@ function renderShoppingList() {
   const body = el("div", { style: { padding: "0 20px 40px" } });
   const shopBanner = bannerNode();
   if (shopBanner) body.appendChild(shopBanner);
-  body.appendChild(sharePanel());
+  body.appendChild(sharePanel("list"));
   body.appendChild(notesCard());
 
   if (shoppingItems.length === 0) {
